@@ -348,7 +348,8 @@ class AllocationService:
     # ---- removal
     def _fetch_parent(self, ctx, mod, parent_id):
         try:
-            data = self.xero.request("GET", f"/{mod['resource']}/{parent_id}", ctx["tenant_id"])
+            data = self.xero.request("GET", f"/{mod['resource']}/{parent_id}", ctx["tenant_id"],
+                                     rate_retries_allowed=ctx.get("rate_retries"))
         except XeroApiError as exc:
             if exc.code == "XERO_NOT_FOUND":
                 raise XeroApiError(404, "INVALID_PARENT_ID", f"{mod['label']} not found in this organisation.") from None
@@ -398,7 +399,8 @@ class AllocationService:
         while True:
             attempt += 1
             try:
-                out["xeroResponse"] = self._summarize(self.xero.request("DELETE", path, ctx["tenant_id"]))
+                out["xeroResponse"] = self._summarize(self.xero.request("DELETE", path, ctx["tenant_id"],
+                                                                        rate_retries_allowed=ctx.get("rate_retries")))
                 return
             except XeroApiError as exc:
                 if not exc.ambiguous:
@@ -420,6 +422,24 @@ class AllocationService:
             raise XeroApiError(502, "VERIFICATION_FAILED", "Xero responded but the allocation still appears on the document. It was NOT confirmed as removed.")
         out["verification"] = {"documentStillExists": True, "allocationPresentAfter": False, "documentStatusAfter": after.get("Status")}
 
+    @staticmethod
+    def _verify_error(exc):
+        """The DELETE went through but the check could not run. A rate limit there is reported as VERIFY_RATE_LIMITED
+        so the caller can resend the item with resend=true: the next pre-flight then confirms it is gone."""
+        if exc.code == "RATE_LIMITED":
+            return XeroApiError(429, "VERIFY_RATE_LIMITED", "Xero accepted the removal, but its rate limit blocked the check. "
+                                "It is checked again automatically.", retry_after=exc.retry_after)
+        return XeroApiError(502, "VERIFICATION_FAILED", "Xero accepted the request but the verification re-fetch failed. Check the document in Xero.")
+
+    def _already_gone(self, parent, payload, out):
+        """A resent item (an earlier attempt may have gone through) that is no longer on the freshly fetched document."""
+        if payload.get("resend") is not True or self._find_allocation(parent, payload["allocationId"]) is not None:
+            return False
+        self._set_verified(out)
+        out.update(alreadyRemoved=True, message="Already removed by an earlier attempt; confirmed by re-fetching the document.",
+                   verification={"documentStillExists": True, "allocationPresentAfter": False, "documentStatusAfter": parent.get("Status")})
+        return True
+
     def _do_remove(self, ctx, mod, payload, out):
         parent_id, allocation_id = payload["parentId"], payload["allocationId"]
         self._guard_budget(ctx)
@@ -428,14 +448,16 @@ class AllocationService:
         out["parentNumber"] = parent.get("CreditNoteNumber")
         out["contactName"] = (parent.get("Contact") or {}).get("Name")
         self._check_parent(mod, parent)
+        if self._already_gone(parent, payload, out):
+            return
         self._check_allocation(parent, payload, out)
         # 2. DELETE - the allocation endpoint only
         self._delete_one(ctx, mod, parent_id, allocation_id, out)
         # 3. Verify by re-fetching
         try:
             after = self._fetch_parent(ctx, mod, parent_id)
-        except XeroApiError:
-            raise XeroApiError(502, "VERIFICATION_FAILED", "Xero accepted the request but the verification re-fetch failed. Check the document in Xero.") from None
+        except XeroApiError as exc:
+            raise self._verify_error(exc) from None
         self._verify_gone(after, allocation_id, out)
 
     # ---- result helpers (shared by single and grouped removal)
@@ -447,7 +469,7 @@ class AllocationService:
 
     @staticmethod
     def _set_failed(out, exc):
-        out.update(ok=False, status="UNVERIFIED" if exc.code in ("VERIFICATION_FAILED", "OUTCOME_UNKNOWN") else "FAILED",
+        out.update(ok=False, status="UNVERIFIED" if exc.code in ("VERIFICATION_FAILED", "OUTCOME_UNKNOWN", "VERIFY_RATE_LIMITED") else "FAILED",
                    errorCode=exc.code, message=exc.message, httpStatus=exc.status)
         if getattr(exc, "retry_after", None):
             out["retryAfter"] = exc.retry_after
@@ -497,7 +519,8 @@ class AllocationService:
             self._inflight.add(lock_key)
         try:
             self._do_remove(ctx, mod, payload, out)
-            self._set_verified(out)
+            if not out.get("alreadyRemoved"):
+                self._set_verified(out)
         except XeroApiError as exc:
             self._set_failed(out, exc)
         except Exception as exc:  # noqa: BLE001 - last resort, never leak details
@@ -582,6 +605,8 @@ class AllocationService:
             if abort:
                 self._set_skipped(out, abort[0], "Skipped because an earlier item hit a connection or limit error.", abort[1])
                 continue
+            if self._already_gone(parent, item, out):
+                continue
             if started and deadline is not None and self.clock() >= deadline:
                 self._set_skipped(out, "TIME_BUDGET", "Not started yet (request time budget reached). Send again.")
                 continue
@@ -600,9 +625,9 @@ class AllocationService:
             return
         try:
             after = self._fetch_parent(ctx, mod, parent_id)
-        except XeroApiError:
+        except XeroApiError as exc:
             for _, out in deleted:
-                self._set_failed(out, XeroApiError(502, "VERIFICATION_FAILED", "Xero accepted the request but the verification re-fetch failed. Check the document in Xero."))
+                self._set_failed(out, self._verify_error(exc))
             return
         for item, out in deleted:
             try:
@@ -661,8 +686,9 @@ class AllocationService:
             for i, res in zip(idxs, group_results):
                 results[i] = res
             for res in group_results:
-                if not res["ok"] and res.get("status") != "SKIPPED" and (res.get("errorCode") in FATAL_CODES or res.get("errorCode") == "RATE_LIMITED"):
-                    aborted, abort_retry = res["errorCode"], res.get("retryAfter")   # RATE_LIMITED: stop the chunk; nothing was processed, the caller waits and resends
+                code = res.get("errorCode")
+                if not res["ok"] and res.get("status") != "SKIPPED" and (code in FATAL_CODES or code in ("RATE_LIMITED", "VERIFY_RATE_LIMITED")):
+                    aborted, abort_retry = ("RATE_LIMITED" if code == "VERIFY_RATE_LIMITED" else code), res.get("retryAfter")   # RATE_LIMITED: stop the chunk; nothing was processed, the caller waits and resends
                     break
         ok = sum(1 for r in results if r["ok"])
         skip = sum(1 for r in results if r.get("status") == "SKIPPED")
@@ -790,6 +816,9 @@ def register(app, *, get_valid_token, force_refresh, get_tenant_info):
     def remove_many(module):
         body, ctx = write_guard(module)
         if body.get("auto") is True:  # one chunk of a "Remove all" run: bigger, but time-boxed
+            # Never sleep on a Xero rate limit inside this request: that pushed it past the proxy / worker timeout
+            # (502/504) and the run stopped after ~50 removals. The browser waits retryAfter and resends instead.
+            ctx["rate_retries"] = 0
             return jsonify(service.remove_bulk(ctx, module, body.get("items"), budget=AUTO_BUDGET_SECONDS, max_items=MAX_AUTO))
         return jsonify(service.remove_bulk(ctx, module, body.get("items")))
 

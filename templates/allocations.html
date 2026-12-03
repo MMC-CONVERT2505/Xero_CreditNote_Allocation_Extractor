@@ -164,6 +164,7 @@
     var BUDGET_MARGIN = 20;             // calls kept free for fetching / checking on top of the server's own reserve
     var TRANSIENT = ['NETWORK_TIMEOUT', 'NETWORK_ERROR', 'XERO_SERVER_ERROR'];   // a failed page is simply asked again
     var PAGE_RETRY_DELAYS = [2000, 5000, 10000];
+    var CHUNK_RETRY_DELAYS = [5000, 15000, 30000, 60000, 60000];   // a Remove-all request lost to a gateway timeout / network error is resent
     var SEARCH_FIELDS = ['parentNumber', 'reference', 'contactName', 'relatedDocumentNumber', 'parentId', 'allocationId'];
     // rows = everything fetched so far (held in the browser); data = the page of rows currently shown
     var st = {module: 'credit_note', page: 1, selected: {}, busy: false, running: false, stop: false, all: null, data: null,
@@ -346,7 +347,7 @@
         $('sel_count').textContent = n;
         $('btn_remove').disabled = !n || st.busy || st.fetching || REMOVAL_BLOCKED;
         $('btn_remove').textContent = n > 1 ? 'Remove Allocations' : 'Remove Allocation';
-        var total = st.complete ? filteredRows().length : 0;
+        var total = st.complete ? filteredRows().filter(function (r) { return r.removable; }).length : 0;
         $('btn_remove_all').textContent = 'Remove all (' + total + ')';
         $('btn_remove_all').disabled = !total || st.busy || st.running || st.fetching || REMOVAL_BLOCKED;
         var removable = st.data ? st.data.rows.filter(function (r) { return r.removable; }) : [];
@@ -559,7 +560,7 @@
         closeAll();
         st.running = true; st.busy = true; st.stop = false; st.selected = {};
         var queue = d.items.slice();
-        var run = {ok: 0, failed: 0, streak: 0, rateWaits: 0, note: '', okIds: {}, total: d.removable, failures: [], started: Date.now(), left: d.rest};
+        var run = {ok: 0, failed: 0, streak: 0, rateWaits: 0, lostChunks: 0, note: '', okIds: {}, total: d.removable, failures: [], started: Date.now(), left: d.rest};
         $('results').innerHTML = ''; notice('', '');
         window.onbeforeunload = function () { return 'Removal is still running.'; };
         updateSel(); renderProgress(run, false, '');
@@ -569,17 +570,38 @@
             if (!queue.length) return finishRun(run, run.left ? run.left + ' allocation(s) are left for the next run because of the daily Xero call budget. After the limit resets, click "Fetch from Xero" with the same dates and run Remove all again.' : '', !!run.left);
             var chunk = takeChunk(queue), byId = {};
             chunk.forEach(function (x) { byId[x.allocationId] = x; });
-            var body = {confirm: true, auto: true, items: chunk.map(function (x) { return {parentId: x.parentId, allocationId: x.allocationId, expectedAmount: x.expectedAmount}; })};
+            var body = {confirm: true, auto: true, items: chunk.map(function (x) {
+                var o = {parentId: x.parentId, allocationId: x.allocationId, expectedAmount: x.expectedAmount};
+                if (x.resend) o.resend = true;          // may already be gone in Xero: the server then confirms that instead of failing
+                return o;
+            })};
+            // The request was lost (proxy / worker timeout, network): Xero may have processed part of it, so it is resent
+            // with resend=true. The server re-checks every item first, so nothing is removed twice.
+            function chunkLost(why) {
+                if (run.lostChunks >= CHUNK_RETRY_DELAYS.length) {
+                    return finishRun(run, 'Stopped: ' + why + ' (' + run.lostChunks + ' retries). The last batch may be partly processed; fetch again to see the real state.');
+                }
+                var delay = CHUNK_RETRY_DELAYS[run.lostChunks++];
+                queue = chunk.map(function (x) { return Object.assign({}, x, {resend: true}); }).concat(queue);
+                run.note = why + ' — retrying this batch in ' + Math.round(delay / 1000) + ' s…';
+                renderProgress(run, false, '');
+                return wait(delay).then(function () { run.note = ''; step(); });
+            }
             api(st.module + '/remove-bulk', {body: body}).then(function (res) {
                 if (!res.results) {
+                    var gateway = !res.errorCode && (res._http >= 500 || !res._http);
+                    if (gateway || TRANSIENT.indexOf(res.errorCode) !== -1) return chunkLost(res.message || 'The server did not answer');
                     return finishRun(run, 'Stopped: ' + (res.message || 'the request failed.') + ' The last batch may be partly processed; fetch again to see the real state.');
                 }
+                run.lostChunks = 0;
                 var requeue = [], fatal = null, pause = 0;
                 res.results.forEach(function (x) {
                     var skipped = x.status === 'SKIPPED';
                     if (x.ok) { run.ok++; run.streak = 0; run.okIds[x.allocationId] = 1; return; }
                     // Not processed by Xero (time budget / rate limit): send again, after the pause Xero asked for.
                     if (x.errorCode === 'RATE_LIMITED') { if (byId[x.allocationId]) requeue.push(byId[x.allocationId]); pause = Math.max(pause, Math.ceil(x.retryAfter || 15)); return; }
+                    // Removed in Xero, but the rate limit blocked the check: resend so the next pre-flight confirms it.
+                    if (x.errorCode === 'VERIFY_RATE_LIMITED') { if (byId[x.allocationId]) requeue.push(Object.assign({}, byId[x.allocationId], {resend: true})); pause = Math.max(pause, Math.ceil(x.retryAfter || 15)); return; }
                     if (skipped && x.errorCode === 'TIME_BUDGET') { if (byId[x.allocationId]) requeue.push(byId[x.allocationId]); return; }
                     if (FATAL.indexOf(x.errorCode) !== -1) fatal = fatal || x;
                     if (skipped) return;                       // never sent to Xero
@@ -596,9 +618,7 @@
                     return wait(pause * 1000).then(function () { run.note = ''; step(); });
                 }
                 step();
-            }).catch(function () {
-                finishRun(run, 'Stopped: network error. The last batch may be partly processed; fetch again to see the real state.');
-            });
+            }).catch(function () { return chunkLost('Network error'); });
         })();
     }
 

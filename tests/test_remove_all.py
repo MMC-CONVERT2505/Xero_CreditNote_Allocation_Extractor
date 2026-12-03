@@ -214,6 +214,37 @@ class PageFetchTests(RemovalTestCase):
             {"parentId": IDS["cn1"], "allocationId": IDS["a1"]}]}).get_json()
         self.assertEqual(again["summary"]["succeeded"], 1)   # sending the same item again afterwards works
 
+    def test_remove_all_chunk_never_sleeps_on_a_short_rate_limit(self):
+        # Regression: a short Retry-After (<= XERO_MAX_INLINE_WAIT) used to be slept INSIDE the Remove-all request, which
+        # pushed it past the proxy / worker timeout (502/504) and the run stopped after ~50 removals.
+        self.xero.fail(lambda c: c["method"] == "DELETE", response=FakeResponse(429, {}, headers={"Retry-After": "5"}))
+        res = self.post(CN, "remove-bulk", {"confirm": True, "auto": True, "items": [
+            {"parentId": IDS["cn1"], "allocationId": IDS["a1"]}]}).get_json()["results"]
+        self.assertEqual((res[0]["errorCode"], res[0]["retryAfter"]), ("RATE_LIMITED", 5.0))
+        self.sleep.assert_not_called()
+
+    def test_rate_limited_verification_is_resent_and_confirmed_without_a_second_delete(self):
+        verify = lambda c: c["method"] == "GET" and c["path"] == f"/CreditNotes/{IDS['cn1']}" and len(self.xero.allocation_deletes()) == 2
+        self.xero.fail(verify, response=FakeResponse(429, {}, headers={"Retry-After": "7"}))
+        items = [{"parentId": IDS["cn1"], "allocationId": IDS["a1"]}, {"parentId": IDS["cn1"], "allocationId": IDS["a4"]}]
+        res = self.post(CN, "remove-bulk", {"confirm": True, "auto": True, "items": items}).get_json()["results"]
+        self.assertEqual([(r["status"], r["errorCode"], r["retryAfter"]) for r in res], [("UNVERIFIED", "VERIFY_RATE_LIMITED", 7.0)] * 2)
+        self.sleep.assert_not_called()
+        again = self.post(CN, "remove-bulk", {"confirm": True, "auto": True,
+                                              "items": [dict(i, resend=True) for i in items]}).get_json()
+        self.assertEqual(again["summary"]["succeeded"], 2)
+        self.assertTrue(all(r["alreadyRemoved"] for r in again["results"]))
+        self.assertEqual(len(self.xero.allocation_deletes()), 2, "each allocation is deleted exactly once")
+
+    def test_a_resent_single_item_that_is_gone_counts_as_removed_but_a_normal_one_does_not(self):
+        self.xero.credit_notes[0]["Allocations"] = [a for a in self.xero.credit_notes[0]["Allocations"] if a["AllocationID"] != IDS["a1"]]
+        item = {"parentId": IDS["cn1"], "allocationId": IDS["a1"]}
+        plain = self.post(CN, "remove-bulk", {"confirm": True, "auto": True, "items": [item]}).get_json()["results"][0]
+        self.assertEqual(plain["errorCode"], "ALLOCATION_NOT_FOUND")
+        resent = self.post(CN, "remove-bulk", {"confirm": True, "auto": True, "items": [dict(item, resend=True)]}).get_json()["results"][0]
+        self.assertEqual((resent["ok"], resent["status"]), (True, "REMOVED_VERIFIED"))
+        self.assertEqual(self.xero.allocation_deletes(), [])
+
 
 def parent_reads(xero):
     return [c for c in xero.calls if c["method"] == "GET" and c["path"].count("/") == 2]
